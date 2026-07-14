@@ -1,0 +1,266 @@
+using UnityEngine;
+using Unity.MLAgents;
+using Unity.MLAgents.Sensors;
+using Unity.MLAgents.Actuators;
+
+/// <summary>
+/// ML-Agents reinforcement learning agent that learns to drive a lap
+/// as fast as possible on a 3D track with turns, slopes and curves.
+///
+/// Observations:
+///  - car dynamics (local velocity, angular velocity, orientation vs gravity)
+///  - direction & distance to the next few waypoints (in car-local space)
+///  - a fan of raycasts filtered by LAYERS to detect walls/obstacles
+///
+/// Rewards (shaped for BEST LAP TIME):
+///  + progress along the track per step (main signal)
+///  + small bonus proportional to forward speed toward the next waypoint
+///  - small penalty every step (time pressure -> faster laps)
+///  - penalty on hitting obstacle/wall layers
+///  - penalty + episode end when off-track or stuck
+///  + big bonus on lap completion, larger when the lap is faster
+/// </summary>
+[RequireComponent(typeof(CarController))]
+public class CarAgent : Agent
+{
+    [Header("References")]
+    public WaypointCircuit circuit;
+    [Tooltip("Where the car respawns each episode. If null, uses initial position.")]
+    public Transform spawnPoint;
+
+    [Header("Layers (set these in the Inspector!)")]
+    [Tooltip("Layer(s) of walls, barriers and 3D obstacles the rays should detect.")]
+    public LayerMask obstacleLayers;
+    [Tooltip("Layer of the drivable track surface (used to detect going off-track).")]
+    public LayerMask trackLayer;
+
+    [Header("Ray Sensor")]
+    [Tooltip("Number of rays in the forward fan (odd number recommended).")]
+    public int rayCount = 11;
+    [Tooltip("Total fan angle in degrees (e.g. 180 = from full left to full right).")]
+    public float rayFanAngle = 180f;
+    [Tooltip("Max ray distance in meters.")]
+    public float rayLength = 30f;
+    [Tooltip("Height above car origin where rays start (avoid hitting the ground).")]
+    public float rayHeight = 0.5f;
+
+    [Header("Waypoint Lookahead")]
+    [Tooltip("How many upcoming waypoints the agent 'sees'. 3 lets it anticipate curves.")]
+    public int lookaheadWaypoints = 3;
+    [Tooltip("Distance to a waypoint below which it counts as passed.")]
+    public float waypointPassDistance = 6f;
+
+    [Header("Reward Tuning")]
+    public float progressRewardScale = 0.05f;   // per meter of track progress
+    public float speedRewardScale = 0.0015f;    // per m/s toward next waypoint, per step
+    public float timePenaltyPerStep = -0.001f;  // constant time pressure
+    public float obstacleHitPenalty = -1f;
+    public bool endEpisodeOnHit = false;        // set true for stricter training later
+    public float offTrackPenalty = -1f;
+    public float lapBaseBonus = 5f;
+    [Tooltip("Reference lap time (s). Faster than this => bigger bonus.")]
+    public float targetLapTime = 60f;
+
+    [Header("Failure Detection")]
+    [Tooltip("Seconds allowed below minSpeed before the episode ends (stuck).")]
+    public float stuckTimeout = 4f;
+    public float minSpeed = 0.5f;
+    [Tooltip("Seconds allowed with no track under the car before ending episode.")]
+    public float offTrackTimeout = 2f;
+
+    CarController car;
+    int nextWaypointIndex;        // waypoint the car is currently driving toward
+    float lastTrackDistance;      // progress along track at previous step
+    float lapStartTime;
+    float lapStartDistance;
+    float stuckTimer;
+    float offTrackTimer;
+    Vector3 initialPosition;
+    Quaternion initialRotation;
+
+    public float CurrentLapTime => Time.time - lapStartTime;
+
+    public override void Initialize()
+    {
+        car = GetComponent<CarController>();
+        initialPosition = spawnPoint ? spawnPoint.position : transform.position;
+        initialRotation = spawnPoint ? spawnPoint.rotation : transform.rotation;
+    }
+
+    public override void OnEpisodeBegin()
+    {
+        car.ResetCar(initialPosition, initialRotation);
+
+        nextWaypointIndex = (circuit.FindNearestWaypointIndex(initialPosition) + 1) % circuit.Count;
+        lastTrackDistance = circuit.GetDistanceAlongTrack(transform.position, nextWaypointIndex - 1);
+        lapStartTime = Time.time;
+        lapStartDistance = lastTrackDistance;
+        stuckTimer = 0f;
+        offTrackTimer = 0f;
+    }
+
+    // ---------------------------------------------------------------------
+    // OBSERVATIONS
+    // ---------------------------------------------------------------------
+    public override void CollectObservations(VectorSensor sensor)
+    {
+        // --- Car dynamics (7 values) ---
+        Vector3 localVel = transform.InverseTransformDirection(car.Body.velocity);
+        sensor.AddObservation(localVel.x / car.topSpeed);   // lateral slip
+        sensor.AddObservation(localVel.z / car.topSpeed);   // forward speed
+        sensor.AddObservation(car.Body.angularVelocity.y / 5f); // yaw rate
+        sensor.AddObservation(car.CurrentSteerNormalized);
+        sensor.AddObservation(car.CurrentThrottleNormalized);
+        // Orientation vs gravity -> lets the agent "feel" slopes and banking
+        sensor.AddObservation(Vector3.Dot(transform.forward, Vector3.up)); // pitch (climb/descent)
+        sensor.AddObservation(Vector3.Dot(transform.right, Vector3.up));   // roll (banking)
+
+        // --- Upcoming waypoints in car-local space (3 values each) ---
+        for (int i = 0; i < lookaheadWaypoints; i++)
+        {
+            Vector3 wp = circuit.GetWaypoint(nextWaypointIndex + i).position;
+            Vector3 local = transform.InverseTransformPoint(wp);
+            float dist = local.magnitude;
+            Vector3 dir = dist > 0.001f ? local / dist : Vector3.zero;
+            sensor.AddObservation(dir.x);                       // left/right of the car
+            sensor.AddObservation(dir.z);                       // ahead/behind
+            sensor.AddObservation(Mathf.Clamp01(dist / 50f));   // normalized distance
+        }
+
+        // --- Layer-filtered obstacle rays (2 values each) ---
+        Vector3 origin = transform.position + transform.up * rayHeight;
+        for (int i = 0; i < rayCount; i++)
+        {
+            float t = rayCount > 1 ? (float)i / (rayCount - 1) : 0.5f;
+            float angle = Mathf.Lerp(-rayFanAngle * 0.5f, rayFanAngle * 0.5f, t);
+            Vector3 dir = Quaternion.AngleAxis(angle, transform.up) * transform.forward;
+
+            if (Physics.Raycast(origin, dir, out RaycastHit hit, rayLength, obstacleLayers))
+            {
+                sensor.AddObservation(hit.distance / rayLength); // how close
+                sensor.AddObservation(1f);                       // something detected
+                Debug.DrawRay(origin, dir * hit.distance, Color.red);
+            }
+            else
+            {
+                sensor.AddObservation(1f);
+                sensor.AddObservation(0f);
+                Debug.DrawRay(origin, dir * rayLength, Color.green);
+            }
+        }
+        // TOTAL OBS SIZE = 7 + (lookaheadWaypoints * 3) + (rayCount * 2)
+        // Defaults: 7 + 9 + 22 = 38  -> set "Space Size = 38" in Behavior Parameters
+    }
+
+    // ---------------------------------------------------------------------
+    // ACTIONS + REWARDS
+    // ---------------------------------------------------------------------
+    public override void OnActionReceived(ActionBuffers actions)
+    {
+        float steer = actions.ContinuousActions[0];
+        float throttle = actions.ContinuousActions[1];
+        car.Drive(steer, throttle);
+
+        // 1) Waypoint passing
+        Vector3 nextWp = circuit.GetWaypoint(nextWaypointIndex).position;
+        if (Vector3.Distance(transform.position, nextWp) < waypointPassDistance)
+        {
+            nextWaypointIndex = (nextWaypointIndex + 1) % circuit.Count;
+        }
+
+        // 2) Progress reward (handles lap wrap-around)
+        float trackDist = circuit.GetDistanceAlongTrack(transform.position, nextWaypointIndex - 1);
+        float delta = trackDist - lastTrackDistance;
+        if (delta < -circuit.TotalLength * 0.5f) delta += circuit.TotalLength;  // crossed finish line
+        if (delta > circuit.TotalLength * 0.5f) delta -= circuit.TotalLength;   // went backwards over line
+        AddReward(delta * progressRewardScale);
+        lastTrackDistance = trackDist;
+
+        // 3) Speed-toward-goal shaping (encourages carrying speed through curves)
+        Vector3 toWp = (nextWp - transform.position).normalized;
+        float speedTowardGoal = Vector3.Dot(car.Body.velocity, toWp);
+        AddReward(Mathf.Max(0f, speedTowardGoal) * speedRewardScale);
+
+        // 4) Time pressure -> optimizes for best lap time
+        AddReward(timePenaltyPerStep);
+
+        // 5) Lap completion
+        float distanceThisLap = trackDist - lapStartDistance;
+        if (distanceThisLap < 0f) distanceThisLap += circuit.TotalLength;
+        if (distanceThisLap >= circuit.TotalLength - waypointPassDistance)
+        {
+            float lapTime = CurrentLapTime;
+            // Faster than targetLapTime => bonus > lapBaseBonus, slower => smaller
+            float bonus = lapBaseBonus * Mathf.Clamp(targetLapTime / Mathf.Max(lapTime, 1f), 0.25f, 3f);
+            AddReward(bonus);
+            Debug.Log($"[CarAgent] Lap complete in {lapTime:F2}s, bonus {bonus:F2}");
+            lapStartTime = Time.time;
+            lapStartDistance = trackDist;
+        }
+
+        CheckOffTrack();
+        CheckStuck();
+    }
+
+    void CheckOffTrack()
+    {
+        // A short ray straight down must hit the track layer, otherwise we're off-road
+        bool onTrack = Physics.Raycast(
+            transform.position + transform.up * 0.5f,
+            -transform.up, 3f, trackLayer);
+
+        if (onTrack)
+        {
+            offTrackTimer = 0f;
+            return;
+        }
+
+        offTrackTimer += Time.fixedDeltaTime;
+        if (offTrackTimer >= offTrackTimeout)
+        {
+            AddReward(offTrackPenalty);
+            EndEpisode();
+        }
+    }
+
+    void CheckStuck()
+    {
+        if (car.Body.linearVelocity.magnitude < minSpeed)
+        {
+            stuckTimer += Time.fixedDeltaTime;
+            if (stuckTimer >= stuckTimeout)
+            {
+                AddReward(-0.5f);
+                EndEpisode();
+            }
+        }
+        else stuckTimer = 0f;
+    }
+
+    void OnCollisionEnter(Collision collision)
+    {
+        // Layer-based obstacle/wall collision detection
+        if (((1 << collision.gameObject.layer) & obstacleLayers) != 0)
+        {
+            AddReward(obstacleHitPenalty);
+            if (endEpisodeOnHit) EndEpisode();
+        }
+    }
+
+    void OnCollisionStay(Collision collision)
+    {
+        // Small continuous penalty for grinding along walls
+        if (((1 << collision.gameObject.layer) & obstacleLayers) != 0)
+            AddReward(-0.01f);
+    }
+
+    // ---------------------------------------------------------------------
+    // HEURISTIC: drive manually with keyboard to test the setup before training
+    // ---------------------------------------------------------------------
+    public override void Heuristic(in ActionBuffers actionsOut)
+    {
+        var continuous = actionsOut.ContinuousActions;
+        continuous[0] = Input.GetAxis("Horizontal"); // steer
+        continuous[1] = Input.GetAxis("Vertical");   // throttle/brake
+    }
+}
