@@ -1,0 +1,54 @@
+# ===== Unity generated (regenerated automatically on open — never commit) =====
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Mm]emoryCaptures/
+[Rr]ecordings/
+
+# Visual Studio / Rider / VS Code caches
+.vs/
+.idea/
+.vscode/
+*.csproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Unity crash reports / packed addressables
+sysinfo.txt
+*.stackdump
+*.apk
+*.aab
+*.unitypackage
+*.app
+
+# ===== ML-Agents / Python (training side) =====
+# Training runs: metrics + checkpoints (heavy). Keep only the final .onnx,
+# which lives in Assets/ and IS committed.
+results/
+# Python virtual environment
+mlagents-env/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# ===== Big local media (optional — uncomment if you have them) =====
+# *.mp4
+# *.wav
